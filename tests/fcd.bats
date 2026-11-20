@@ -35,29 +35,32 @@ setup() {
   [ "$(junit_counts "$d")" = "5 2 1 2.0" ]
 }
 
-@test "an explain covers only reasons that contain its rule, and only until its end date" {
-  R_REPO=$(mktemp -d)
-  cat >"$R_REPO/explains.yaml" <<'YAML'
-- id: EXP-001
-  gate: security
-  rule: "versheid"
-  reason: "test"
-  approver: sim007
-  until: 2999-12-31
-- id: EXP-OLD
-  gate: security
-  rule: "kwetsbaarheid"
-  approver: sim007
-  until: 2000-01-01
-YAML
-  [ "$(explain_for security 'versheid: een library loopt een major-versie achter')" = EXP-001 ]
-  [ -z "$(explain_for security 'image x: kritieke of hoge kwetsbaarheid')" ]
-  [ -z "$(explain_for code 'versheid: x')" ]
+@test "an explain covers only reasons that contain its rule, its subject, and only until its end date" {
+  CFG=$(mktemp); R_NAME=sk-demo
+  cat >"$CFG" <<'PROPS'
+Explanation/EXP-001/spec/gate=security
+Explanation/EXP-001/spec/rule=versheid frontend
+Explanation/EXP-001/spec/subject=sk-demo
+Explanation/EXP-001/spec/approver=sim007
+Explanation/EXP-001/spec/until=2999-12-31
+Explanation/EXP-OLD/spec/gate=security
+Explanation/EXP-OLD/spec/rule=kwetsbaarheid
+Explanation/EXP-OLD/spec/approver=sim007
+Explanation/EXP-OLD/spec/until=2000-01-01
+Explanation/EXP-OTHER/spec/gate=security
+Explanation/EXP-OTHER/spec/rule=licentie
+Explanation/EXP-OTHER/spec/subject=fcd-dashboard
+Explanation/EXP-OTHER/spec/approver=sim007
+PROPS
+  [ "$(explain_for security 'versheid frontend (npm): meer dan 0 major-versie(s) achter')" = EXP-001 ]
+  [ -z "$(explain_for security 'image x: kwetsbaarheid (CRITICAL,HIGH)')" ]
+  [ -z "$(explain_for security 'image x: licentie niet toegestaan')" ]
+  [ -z "$(explain_for code 'versheid frontend: x')" ]
 }
 
 @test "a gate keeps every reason, and an explain covers only its own" {
-  R_REPO=$(mktemp -d); R_DIR=$(mktemp -d)
-  printf -- '- id: EXP-001\n  gate: security\n  rule: "versheid"\n  approver: sim007\n  until: 2999-12-31\n' >"$R_REPO/explains.yaml"
+  CFG=$(mktemp); R_DIR=$(mktemp -d); R_NAME=sk-demo
+  printf 'Explanation/EXP-001/spec/gate=security\nExplanation/EXP-001/spec/rule=versheid\nExplanation/EXP-001/spec/approver=sim007\nExplanation/EXP-001/spec/until=2999-12-31\n' >"$CFG"
   emit() { printf '%s\n' "$3" >"$R_DIR/gate.json"; }
   finish_run() { :; }
   GATE_REASONS="image x: kritieke of hoge kwetsbaarheid; versheid: een library loopt achter"
@@ -68,8 +71,8 @@ YAML
 }
 
 @test "explain_json gives the details of an explain for the log line" {
-  R_REPO=$(mktemp -d)
-  printf -- '- id: EXP-001\n  gate: security\n  rule: "versheid"\n  reason: "Angular 21 -> 22"\n  approver: sim007\n  until: 2026-12-31\n' >"$R_REPO/explains.yaml"
+  CFG=$(mktemp)
+  printf 'Explanation/EXP-001/spec/gate=security\nExplanation/EXP-001/spec/rule=versheid\nExplanation/EXP-001/spec/reason=Angular 21 -> 22\nExplanation/EXP-001/spec/approver=sim007\nExplanation/EXP-001/spec/until=2026-12-31\n' >"$CFG"
   [ "$(explain_json EXP-001)" = '{"id":"EXP-001","gate":"security","rule":"versheid","reason":"Angular 21 -> 22","approver":"sim007","until":"2026-12-31"}' ]
 }
 
@@ -87,3 +90,34 @@ YAML
   [ "$(ver_get . SUBPRODUCT_VERSION)" = 0.4.0 ]
   [ "$(ver_get . X_BACKEND_VERSION)" = 0.4.1 ]
 }
+
+@test "the configuration is read as Kind/name/path: values, lists, keys and names" {
+  CFG=$(mktemp)
+  cat >"$CFG" <<'PROPS'
+Pipeline/pipeline/spec/steps/0=static-check
+Pipeline/pipeline/spec/steps/1=unit-tests
+Pipeline/pipeline/spec/steps/10=release
+Pipeline/pipeline/spec/steps/2=contract-test
+QualityGate/security/spec/thresholds/freshness/maxMajorBehind=1
+Environment/demo/spec/ports/dashboard=8070
+Environment/demo/spec/ports/stub-bar=8092
+QualityGate/code/spec/afterSteps/0=static-check
+PROPS
+  [ "$(cfg QualityGate security spec/thresholds/freshness/maxMajorBehind)" = 1 ]
+  [ "$(cfg QualityGate security spec/thresholds/missing/max 0)" = 0 ]
+  [ "$(cfg_list Pipeline pipeline spec/steps | paste -sd, -)" = static-check,unit-tests,contract-test,release ]
+  [ "$(cfg_keys Environment demo spec/ports | paste -sd, -)" = dashboard,stub-bar ]
+  [ "$(cfg_names QualityGate | paste -sd, -)" = security,code ]
+}
+
+@test "freshness: the threshold of the configuration decides, per part" {
+  CFG=$(mktemp); R_DIR=$(mktemp -d)
+  printf 'QualityGate/security/spec/thresholds/freshness/maxMajorBehind=1\nQualityGate/security/spec/thresholds/freshness/undetermined=warn\n' >"$CFG"
+  ci_freshness() { printf 'freshness|backend (maven)|a:b|1.5.9|3.0.9\nfreshness|frontend (npm)|@angular/core|21.2.0|22.3.0\n'; }
+  step_state() { printf '%s=%q\n' "$1" "$2" >>"$R_DIR/.state"; }
+  freshness
+  . "$R_DIR/.state"
+  [[ "$GATE_REASONS" == *"versheid backend (maven): meer dan 1 major"* ]]
+  [[ "$GATE_REASONS" != *"versheid frontend"* ]]
+}
+
