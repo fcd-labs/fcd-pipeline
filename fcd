@@ -383,7 +383,7 @@ threshold() { cfg QualityGate "$1" "spec/thresholds/$2" "${3:-}"; }   # gate pat
 
 run_step() { # number name [container]: a step for the sub-product, or for one of its containers (Step.spec.level: container)
   local n=$1 name=$2 title fn t0 rc outcome dur
-  R_CONTAINER=${3:-}
+  R_CONTAINER=${3:-}; R_STEP=$name
   title=$(cfg Step "$name" metadata/title "$name")
   fn="step_$(printf '%s' "$name" | tr '-' '_')"
   local log="$R_DIR/step-$n-$name${R_CONTAINER:+-$R_CONTAINER}.log"
@@ -772,7 +772,7 @@ EOF_HEADERS
     echo "== schemathesis $name: $spec against $url (checks: ${checks:-all})"
     docker run --rm --network "${R_EPHEMERAL}_default" -v "$R_REPO":/spec:ro -v "$R_DIR/reports/integration":/reports \
       "$TOOL_SCHEMATHESIS" run "/spec/$spec" --url "$url" --checks "${checks:-all}" --max-examples "$examples" --workers 1 \
-      "${headers[@]}" --report junit --report-junit-path "/reports/TEST-$name.xml" >"$R_DIR/integration-$name.log" 2>&1 &
+      ${headers[@]+"${headers[@]}"} --report junit --report-junit-path "/reports/TEST-$name.xml" >"$R_DIR/integration-$name.log" 2>&1 &
     pids+=("$!"); names+=("$name"); starts+=("$(now_s)")
   done
   while [ "$i" -lt "${#pids[@]}" ]; do
@@ -789,35 +789,63 @@ EOF_HEADERS
 
 images() { compose_r "$R_PROJECT" config --images; }
 
-step_security_freshness() { # vulnerabilities, secrets, configuration; freshness of libraries
+# The security gate: four steps (vulnerabilities, secrets, configuration, freshness), each with its own threshold
+# of the gate (QualityGate security spec/thresholds) and its own cache (Step.spec.cache of the running step: R_STEP).
+# security-freshness is the four together, with its own cache.
+step_security_freshness() { # vulnerabilities, secrets, configuration; freshness of libraries (the order of 0.7.0)
+  vulnerabilities repository
+  secrets
+  configuration
+  vulnerabilities images
+  echo "== freshness"
+  freshness
+}
+step_vulnerabilities() { vulnerabilities repository; vulnerabilities images; }
+step_secrets() { # a threshold other than 0: no scan, shown as skipped
+  [ "$(threshold security secrets/max 0)" = 0 ] || { s_skip "drempel secrets/max is niet 0: geen geheimenscan"; return 0; }
+  secrets
+}
+step_configuration() { configuration; }
+step_freshness() { freshness; }
+
+step_cache() { [ "$(cfg Step "${R_STEP:-}" spec/cache false)" = true ]; }   # is the running step shortened (Step.spec.cache)?
+
+vulnerabilities() { # repository|images; Trivy exit code 3 = findings, anything else non-zero = the scan failed
   mkdir -p "$R_DIR/scan"
-  local vsev msev fix=""
+  local vsev fix=""
   vsev=$(cfg_list QualityGate security spec/thresholds/vulnerabilities/severities | paste -sd, -)
-  msev=$(cfg_list QualityGate security spec/thresholds/misconfigurations/severities | paste -sd, -)
   [ "$(threshold security vulnerabilities/onlyWithFix true)" = true ] && fix=--ignore-unfixed
-  # Trivy: exit code 3 = findings, anything else non-zero = the scan itself failed (both close the gate).
-  echo "== repository: vulnerabilities ($vsev)"
-  scan_r "repository: kwetsbaarheid ($vsev)" fs --exit-code 3 --severity "${vsev:-CRITICAL,HIGH}" --scanners vuln --offline-scan $fix --skip-dirs /repo/.fcd /repo
-  echo "== repository: secrets"
-  if [ "$(threshold security secrets/max 0)" = 0 ]; then
-    scan_r "repository: geheim gevonden" fs --exit-code 3 --scanners secret --offline-scan --skip-dirs /repo/.fcd /repo
-  fi
-  echo "== repository: configuration ($msev)"
-  scan_r "repository: misconfiguratie ($msev)" fs --exit-code 3 --severity "${msev:-CRITICAL,HIGH}" --scanners misconfig --offline-scan --skip-dirs /repo/.fcd /repo
-  if [ -n "${CI_COMPOSE_FILES:-}" ]; then
+  if [ "$1" = repository ]; then
+    echo "== repository: vulnerabilities ($vsev)"
+    scan_r "repository: kwetsbaarheid ($vsev)" fs --exit-code 3 --severity "${vsev:-CRITICAL,HIGH}" --scanners vuln --offline-scan $fix --skip-dirs /repo/.fcd /repo
+  elif [ -n "${CI_COMPOSE_FILES:-}" ]; then
     local img
     for img in $(images); do
       echo "== image $img"
       SCAN_IMAGE=$img
-      if [ "$(cfg Step security-freshness spec/cache false)" != true ] || [ ! -f "$FCD_HOME/cache/security-freshness/$(scan_cache_key image --exit-code 3 --severity "${vsev:-CRITICAL,HIGH}" $fix --input /scan/image.tar).rc" ]; then
+      if ! step_cache || [ ! -f "$FCD_HOME/cache/$R_STEP/$(scan_cache_key image --exit-code 3 --severity "${vsev:-CRITICAL,HIGH}" $fix --input /scan/image.tar).rc" ]; then
         docker save -o "$R_DIR/scan/image.tar" "$img"
       fi
       scan_r "image $img: kwetsbaarheid ($vsev)" image --exit-code 3 --severity "${vsev:-CRITICAL,HIGH}" $fix --input /scan/image.tar
       rm -f "$R_DIR/scan/image.tar"
     done
   fi
-  echo "== freshness"
-  freshness
+}
+
+secrets() { # only with the threshold 0 (security-freshness: no scan otherwise, as before)
+  mkdir -p "$R_DIR/scan"
+  echo "== repository: secrets"
+  if [ "$(threshold security secrets/max 0)" = 0 ]; then
+    scan_r "repository: geheim gevonden" fs --exit-code 3 --scanners secret --offline-scan --skip-dirs /repo/.fcd /repo
+  fi
+}
+
+configuration() {
+  mkdir -p "$R_DIR/scan"
+  local msev
+  msev=$(cfg_list QualityGate security spec/thresholds/misconfigurations/severities | paste -sd, -)
+  echo "== repository: configuration ($msev)"
+  scan_r "repository: misconfiguratie ($msev)" fs --exit-code 3 --severity "${msev:-CRITICAL,HIGH}" --scanners misconfig --offline-scan --skip-dirs /repo/.fcd /repo
 }
 
 freshness() { # the repository reports "freshness|part|name|current|latest"; the threshold is in the configuration
@@ -827,7 +855,7 @@ freshness() { # the repository reports "freshness|part|name|current|latest"; the
   # The facts depend on the dependency files; a shortened step (Step.spec.cache) takes them from the cache.
   local key; key=$(git -C "$R_REPO" ls-files -s -- '*pom.xml' '*package.json' '*package-lock.json' | shasum -a 256 | cut -c1-32)
   local fdir="$FCD_HOME/cache/freshness"
-  if [ "$(cfg Step security-freshness spec/cache false)" = true ] && [ -f "$fdir/$key.txt" ]; then
+  if step_cache && [ -f "$fdir/$key.txt" ]; then
     echo "(versheid uit de cache van de voorbereiding: $key)"; cp "$fdir/$key.txt" "$R_DIR/freshness.txt"; rc=$(cat "$fdir/$key.rc")
   else
     ci_freshness >"$R_DIR/freshness.txt" || rc=$?
@@ -876,7 +904,7 @@ cached() { # step key command...: a shortened step (Step.spec.cache) takes a def
 
 scan_r() { # reason trivy-args...: run a scan; findings (exit 3) or a failed scan close the gate, each with its own reason
   local reason=$1 rc=0; shift
-  cached security-freshness "$(scan_cache_key "$@")" trivy_r "$@" || rc=$?
+  cached "${R_STEP:-}" "$(scan_cache_key "$@")" trivy_r "$@" || rc=$?
   case $rc in
     0) ;;
     3) s_fail "$reason" ;;
@@ -974,7 +1002,7 @@ step_end_to_end_tests() { # Playwright on the deployed sub-product
   pattern=$(cfg Step end-to-end-tests spec/grep "")
   [ -n "$pattern" ] && grep=(--grep "$pattern") && echo "only the tests matching $pattern (Step.spec.grep)"
   if [ "$R_LIVE" = 1 ]; then
-    expected=$(docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true "$tag" --list "${grep[@]}" 2>/dev/null \
+    expected=$(docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true "$tag" --list ${grep[@]+"${grep[@]}"} 2>/dev/null \
       | sed -n 's/^Total: \([0-9][0-9]*\) test.*/\1/p' | tail -1 || true)
   fi
   test_started end-to-end "$expected"
@@ -982,7 +1010,7 @@ step_end_to_end_tests() { # Playwright on the deployed sub-product
   docker run --rm --network "${R_E2E_PROJECT:-$R_PROJECT}_default" \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true --shm-size 1g \
     -v "$R_DIR/reports/e2e":/reports -e PLAYWRIGHT_JUNIT_OUTPUT_FILE=/reports/TEST-e2e.xml \
-    "$tag" --reporter=list,junit "${grep[@]}" >"$out" 2>&1 &
+    "$tag" --reporter=list,junit ${grep[@]+"${grep[@]}"} >"$out" 2>&1 &
   pid=$!
   [ "$R_LIVE" = 1 ] && watch_progress end-to-end "$out" "$pid" playwright_counts
   wait "$pid" || true

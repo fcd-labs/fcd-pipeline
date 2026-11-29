@@ -4,6 +4,15 @@ Alle wijzigingen per versie. Formaat: [Keep a Changelog](https://keepachangelog.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-29
+
+### Toegevoegd
+- De securitygate in vier stappen: `vulnerabilities` (kwetsbaarheden in de repository en de images), `secrets` (geheimen), `configuration` (misconfiguratie) en `freshness` (versheid van libraries). Elke stap heeft een eigen logregel en leest zijn eigen drempel van de securitygate (`QualityGate security spec/thresholds`); de redenen zijn dezelfde, dus afwijkingen werken per stap. Een ingekorte stap (`Step.spec.cache`) heeft zijn eigen cache. `secrets` met een drempel die niet 0 is, staat op overgeslagen, met reden (besluit B6).
+- `security-freshness` blijft: de vier samen, in dezelfde volgorde, met dezelfde redenen en dezelfde cache als in 0.7.0.
+
+### Opgelost
+- Met bash 3.2 (macOS) en `set -u` stopte `fcd` bij een lege lijst: lege `CI_TEST_HEADERS` (integratietests) of een lege `Step.spec.grep` (end-to-end tests).
+
 ## [0.7.0] - 2026-11-21
 
 ### Toegevoegd

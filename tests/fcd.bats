@@ -294,3 +294,93 @@ PROPS
   grep -q '"outcome":"closed","reason":"afgebroken: Demo opnieuw"' "$R_DIR/lines"
   grep -q 'finish failure' "$R_DIR/lines"
 }
+
+# -- the security gate in four steps (vulnerabilities, secrets, configuration, freshness); security-freshness = the four
+
+security_setup() { # a configuration, a fake Trivy that finds something in every scan, and a fake ci_freshness
+  CFG=$(mktemp); R_DIR=$(mktemp -d); R_REPO=$(mktemp -d); FCD_HOME=$(mktemp -d); TOOL_TRIVY=trivy
+  cat >"$CFG" <<'PROPS'
+QualityGate/security/spec/thresholds/vulnerabilities/severities/0=CRITICAL
+QualityGate/security/spec/thresholds/vulnerabilities/severities/1=HIGH
+QualityGate/security/spec/thresholds/secrets/max=0
+QualityGate/security/spec/thresholds/misconfigurations/severities/0=CRITICAL
+QualityGate/security/spec/thresholds/freshness/maxMajorBehind=0
+PROPS
+  CI_COMPOSE_FILES=compose.yaml
+  images() { echo app:1; }
+  docker() { :; }
+  trivy_r() { echo "trivy $*" >>"$R_DIR/trivy.calls"; return 3; }
+  ci_freshness() { printf 'freshness|backend (maven)|a:b|1.0.0|2.0.0\n'; }
+  command -v shasum >/dev/null || shasum() { sha256sum; }   # macOS has shasum, this container sha256sum
+}
+reasons_of() { # step -> the reasons of the gate after that step, as run_step passes them on
+  rm -f "$R_DIR/.step-state"; GATE_REASONS=""; STEP_REASON=""; STEP_SKIPPED=0; R_STEP=$1
+  ( "step_$(printf '%s' "$1" | tr '-' '_')" ) >/dev/null 2>&1
+  [ -f "$R_DIR/.step-state" ] && . "$R_DIR/.step-state"
+  printf '%s' "$GATE_REASONS"
+}
+
+@test "security: each of the four steps gives its own reasons; security-freshness gives them all, in the order of 0.7.0" {
+  security_setup
+  [ "$(reasons_of vulnerabilities)" = "repository: kwetsbaarheid (CRITICAL,HIGH); image app:1: kwetsbaarheid (CRITICAL,HIGH)" ]
+  [ "$(reasons_of secrets)" = "repository: geheim gevonden" ]
+  [ "$(reasons_of configuration)" = "repository: misconfiguratie (CRITICAL)" ]
+  [ "$(reasons_of freshness)" = "versheid backend (maven): meer dan 0 major-versie(s) achter: a:b 1.0.0->2.0.0" ]
+  [ "$(reasons_of security-freshness)" = "repository: kwetsbaarheid (CRITICAL,HIGH); repository: geheim gevonden; repository: misconfiguratie (CRITICAL); image app:1: kwetsbaarheid (CRITICAL,HIGH); versheid backend (maven): meer dan 0 major-versie(s) achter: a:b 1.0.0->2.0.0" ]
+}
+
+@test "security: secrets with a threshold other than 0 is skipped with a reason; security-freshness scans no secrets, as before" {
+  security_setup
+  sed -i 's|secrets/max=0|secrets/max=1|' "$CFG"
+  reasons_of secrets >"$R_DIR/out"
+  [ ! -s "$R_DIR/out" ]
+  [ "$STEP_SKIPPED" = 1 ]
+  [ "$STEP_REASON" = "drempel secrets/max is niet 0: geen geheimenscan" ]
+  [[ "$(reasons_of security-freshness)" != *"geheim"* ]]
+  ! grep -q 'scanners secret' "$R_DIR/trivy.calls"
+}
+
+@test "security: run_step tells a step its name; each step has its own cache (Step.spec.cache), only when shortened" {
+  security_setup
+  emit() { :; }; R_STEP_COUNT=13 R_ID=r1 R_LIVE=0 R_UNCHANGED="" GATE_REASONS=""
+  printf 'Step/configuration/spec/cache=true\n' >>"$CFG"
+  run_step 8 configuration >/dev/null
+  [ -n "$(ls "$FCD_HOME/cache/configuration")" ]
+  # the second time from the cache: Trivy does not run
+  : >"$R_DIR/trivy.calls"; GATE_REASONS=""
+  run_step 8 configuration >/dev/null
+  [ ! -s "$R_DIR/trivy.calls" ]
+  [ "$GATE_REASONS" = "repository: misconfiguratie (CRITICAL)" ]
+  # a step without cache: true always scans
+  : >"$R_DIR/trivy.calls"; GATE_REASONS=""
+  run_step 7 secrets >/dev/null; run_step 7 secrets >/dev/null
+  [ "$(grep -c 'scanners secret' "$R_DIR/trivy.calls")" = 2 ]
+}
+
+@test "security: security-freshness keeps its own cache, so the cache of the preparation stays valid" {
+  security_setup
+  printf 'Step/security-freshness/spec/cache=true\n' >>"$CFG"
+  reasons_of security-freshness >/dev/null
+  [ -n "$(ls "$FCD_HOME/cache/security-freshness")" ]
+  [ -n "$(ls "$FCD_HOME/cache/freshness")" ]
+  : >"$R_DIR/trivy.calls"
+  reasons_of security-freshness >/dev/null
+  [ ! -s "$R_DIR/trivy.calls" ]
+}
+
+@test "freshness: the cache of the running step counts (freshness or security-freshness), not of another step" {
+  security_setup
+  ci_freshness() { echo x >>"$R_DIR/fresh.calls"; printf 'freshness|backend (maven)|a:b|1.0.0|1.1.0\n'; }
+  printf 'Step/freshness/spec/cache=true\n' >>"$CFG"
+  reasons_of freshness >/dev/null; reasons_of freshness >/dev/null
+  [ "$(wc -l <"$R_DIR/fresh.calls" | tr -d ' ')" = 1 ]
+  reasons_of security-freshness >/dev/null
+  [ "$(wc -l <"$R_DIR/fresh.calls" | tr -d ' ')" = 2 ]
+}
+
+@test "bash 3.2 (macOS) with set -u: no list of arguments that can be empty without \${arr[@]+...}" {
+  # bash 3.2 stops at "\${arr[@]}" of an empty list with set -u (bash 5 in this container does not, so read the code).
+  ! grep -nE '[^+]"\$\{(headers|grep)\[@\]\}"' /code/fcd
+  grep -q '\${headers\[@\]+"\${headers\[@\]}"}' /code/fcd
+  [ "$(grep -c '\${grep\[@\]+"\${grep\[@\]}"}' /code/fcd)" = 2 ]
+}
