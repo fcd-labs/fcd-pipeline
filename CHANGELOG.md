@@ -4,6 +4,9 @@ Alle wijzigingen per versie. Formaat: [Keep a Changelog](https://keepachangelog.
 
 ## [Unreleased]
 
+### Gewijzigd
+- `CLAUDE.md` verwijst naar de gezamenlijke regels in `fcd/CLAUDE.md`.
+
 ## [0.8.0] - 2026-11-29
 
 ### Toegevoegd
